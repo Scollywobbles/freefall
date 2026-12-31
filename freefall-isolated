@@ -1,0 +1,18 @@
+#!/usr/bin/python3 -ISB
+"""Trusted bootstrap. Start the fixed broker without user Python or token variables."""
+import os
+import sys
+from pathlib import Path
+
+if __name__ == "__main__":
+    broker = Path(__file__).resolve().parent / "isolated" / "broker.py"
+    desktop = ("HOME", "XDG_RUNTIME_DIR", "XDG_CURRENT_DESKTOP", "XDG_SESSION_TYPE",
+               "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS")
+    env = {name: os.environ[name] for name in desktop if name in os.environ}
+    env.update(PATH="/usr/bin", LANG="C.UTF-8")
+    env["KDE_SESSION_VERSION"] = "6"
+    dirs = ["/var/lib/flatpak/exports/share", "/usr/local/share", "/usr/share"]
+    if "HOME" in env:
+        dirs.insert(0, env["HOME"] + "/.local/share/flatpak/exports/share")
+    env["XDG_DATA_DIRS"] = ":".join(dirs)
+    os.execve("/usr/bin/python3", ["python3", "-ISB", str(broker), *sys.argv[1:]], env)
