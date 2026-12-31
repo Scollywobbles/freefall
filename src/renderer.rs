@@ -1,5 +1,5 @@
 //! Keep rendering and platform overlay handles on one dedicated thread.
-//! Each command is acknowledged after it has been applied to the sandbox or committed.
+//! Acknowledge every local command after committing it to the overlay.
 use std::{sync::Arc, thread, time::Duration};
 
 use anyhow::{Context, Result, bail};
@@ -12,13 +12,10 @@ use tokio::{
     time::timeout,
 };
 
-#[cfg(target_os = "linux")]
-use crate::ink::View;
 use crate::{
-    ink::Tone,
-    overlay::{OutputTarget, WinOverlayTarget},
+    ink::{Tone, View},
+    overlay::OutputTarget,
     protocol::Screen,
-    sandbox::Sandbox,
 };
 
 #[derive(Debug, Default)]
@@ -65,8 +62,6 @@ pub struct Renderer {
     send: mpsc::Sender<Request>,
     status_closed: Arc<Notify>,
     #[cfg(target_os = "linux")]
-    pub(crate) x11_samples: Option<Arc<Vec<Value>>>,
-    #[cfg(target_os = "linux")]
     pub(crate) wayland_views: Arc<[View]>,
 }
 
@@ -82,92 +77,10 @@ impl Renderer {
                 send,
                 status_closed: Arc::default(),
                 #[cfg(target_os = "linux")]
-                x11_samples: None,
-                #[cfg(target_os = "linux")]
                 wayland_views: Arc::default(),
             },
             requests,
         )
-    }
-
-    pub fn sandbox(demo: bool) -> Result<Self> {
-        let (renderer, mut requests) = Self::channel();
-        thread::Builder::new()
-            .name("sandbox".into())
-            .spawn(move || {
-                let mut sandbox = Sandbox::new(demo);
-                while let Some(request) = requests.blocking_recv() {
-                    match request {
-                        Request::Apply(cmd, reply) => {
-                            let _ = reply.send(sandbox.execute(&cmd));
-                        }
-                        Request::Frame(reply) => {
-                            let _ = reply.send(sandbox.frame());
-                        }
-                        Request::RawFrame(reply) => {
-                            let _ = reply.send(sandbox.render_rgb());
-                        }
-                        Request::Status(text, tone, reply) => {
-                            sandbox.ink.set_status(text, tone.tone());
-                            let _ = reply.send(Ok(()));
-                        }
-                        Request::Visible(_, reply) => {
-                            let _ = reply.send(Err(anyhow::anyhow!(
-                                "Overlay visibility toggle is not supported in sandbox mode"
-                            )));
-                        }
-                        #[cfg(target_os = "linux")]
-                        Request::Retarget(_, reply) | Request::Typewriter(_, reply) => {
-                            let _ =
-                                reply.send(Err(anyhow::anyhow!("Sandbox has no Wayland output")));
-                        }
-                        Request::Reset(reply) => {
-                            sandbox = Sandbox::new(demo);
-                            let _ = reply.send(Ok(()));
-                        }
-                    }
-                }
-            })?;
-        Ok(renderer)
-    }
-
-    #[cfg(target_os = "linux")]
-    pub(crate) async fn x11(
-        desktop: std::sync::Arc<crate::backend::x11::Desktop>,
-        opts: &crate::options::Options,
-    ) -> Result<Self> {
-        let (mut renderer, requests) = Self::channel();
-        let bounds = desktop.layout.bounds;
-        let offset = (bounds.x, bounds.y);
-        let size = bounds.size();
-        let screen = desktop.layout.screen;
-        renderer.x11_samples = Some(Arc::new(crate::demo::display_samples(&desktop.layout)));
-        let runtime = Handle::current();
-        let preferences = opts.replies.clone().or_else(|| {
-            opts.bar
-                .then(|| tokio::sync::watch::channel(Default::default()).0)
-        });
-        let mic = opts.mic();
-        let (started, ready) = oneshot::channel();
-        thread::Builder::new()
-            .name("x11-overlay".into())
-            .spawn(
-                move || match crate::x11_overlay::X11Overlay::open(offset, size) {
-                    Ok(mut overlay) => {
-                        overlay.attach(desktop, preferences, mic);
-                        if started.send(Ok(())).is_ok() {
-                            overlay.run(screen, requests, runtime);
-                        }
-                    }
-                    Err(e) => {
-                        let _ = started.send(Err(e));
-                    }
-                },
-            )?;
-        timeout(Duration::from_secs(4), ready)
-            .await
-            .context("X11 overlay startup timed out")???;
-        Ok(renderer)
     }
 
     #[cfg(target_os = "linux")]
@@ -307,90 +220,6 @@ impl Renderer {
             .await
             .context("Overlay startup timed out")???;
         Ok(renderer)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub async fn wayland(
-        _screen: Screen,
-        _target: Option<OutputTarget>,
-        _typewriter: bool,
-    ) -> Result<Self> {
-        bail!("Wayland overlay is only supported on Linux")
-    }
-
-    #[cfg(target_os = "linux")]
-    pub async fn gnome_dbus(screen: Screen, rect: Option<(i32, i32, u32, u32)>) -> Result<Self> {
-        let (renderer, requests) = Self::channel();
-        let (started, ready) = oneshot::channel();
-        let runtime = Handle::current();
-        thread::Builder::new()
-            .name("gnome-overlay".into())
-            .spawn(move || {
-                match runtime.block_on(crate::gnome_overlay::GnomeOverlay::open(screen, rect)) {
-                    Ok(overlay) => {
-                        if started.send(Ok(())).is_ok()
-                            && let Err(e) = runtime.block_on(overlay.run(requests))
-                        {
-                            eprintln!("[OVERLAY] {e:#}");
-                        }
-                    }
-                    Err(e) => {
-                        let _ = started.send(Err(e));
-                    }
-                }
-            })?;
-        timeout(Duration::from_secs(4), ready)
-            .await
-            .context("GNOME overlay startup timed out")???;
-        Ok(renderer)
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub async fn gnome_dbus(_screen: Screen, _rect: Option<(i32, i32, u32, u32)>) -> Result<Self> {
-        bail!("GNOME overlay is only supported on Linux")
-    }
-
-    #[cfg(windows)]
-    pub async fn windows(screen: Screen, target: WinOverlayTarget) -> Result<Self> {
-        Self::windows_outputs(screen, vec![target]).await
-    }
-
-    #[cfg(windows)]
-    pub async fn windows_outputs(screen: Screen, targets: Vec<WinOverlayTarget>) -> Result<Self> {
-        anyhow::ensure!(!targets.is_empty(), "No Windows monitors to share");
-        let (renderer, requests) = Self::channel();
-        let (started, ready) = oneshot::channel();
-        let runtime = Handle::current();
-        thread::Builder::new()
-            .name("overlay".into())
-            .spawn(
-                move || match crate::overlay::WinOverlay::open(screen, targets) {
-                    Ok(overlay) => {
-                        if started.send(Ok(())).is_ok()
-                            && let Err(e) = overlay.run(&runtime, requests)
-                        {
-                            eprintln!("[OVERLAY] {e:#}");
-                        }
-                    }
-                    Err(e) => {
-                        let _ = started.send(Err(e));
-                    }
-                },
-            )?;
-        timeout(Duration::from_secs(4), ready)
-            .await
-            .context("Windows overlay startup timed out")???;
-        Ok(renderer)
-    }
-
-    #[cfg(not(windows))]
-    pub async fn windows(_screen: Screen, _target: WinOverlayTarget) -> Result<Self> {
-        bail!("Windows overlay is only supported on Windows")
-    }
-
-    #[cfg(not(windows))]
-    pub async fn windows_outputs(_screen: Screen, _targets: Vec<WinOverlayTarget>) -> Result<Self> {
-        bail!("Windows overlay is only supported on Windows")
     }
 
     async fn request<T>(

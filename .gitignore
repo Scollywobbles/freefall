@@ -19,3 +19,9 @@ result-*
 /android/local.properties
 /android/*.jks
 /android/*.keystore
+
+# Local Python caches and credential files
+__pycache__/
+*.pyc
+auth.json
+.env
